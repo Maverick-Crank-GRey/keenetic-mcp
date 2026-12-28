@@ -7,6 +7,7 @@ import { runInitFromTerminal } from './cli/init.js';
 import { configDir, readStoredConfig } from './config/discover.js';
 import { loadConfig } from './config/load.js';
 import { createSecretStore, spawnRunner } from './config/secrets.js';
+import { createHttpServer, parseHttpOptions } from './http.js';
 import { createBackupGuard } from './router/backup.js';
 import { createClient } from './router/client.js';
 import { registerConfigTools } from './tools/config.js';
@@ -67,6 +68,32 @@ async function main(): Promise<void> {
     readOnly: config.readOnly,
     backup: createBackupGuard(client.rci, backupName, () => new Date())
   };
+
+  const httpOpts = parseHttpOptions(process.argv.slice(2), process.env);
+  if (httpOpts.enabled) {
+    const httpServer = createHttpServer(() => createServer(ctx), {
+      host: config.host,
+      user: config.login,
+      readOnly: config.readOnly,
+      configured: Boolean(config.password)
+    });
+    const shutdown = (): void => {
+      httpServer.close(() => process.exit(0));
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once('error', reject);
+      httpServer.listen(httpOpts.port, httpOpts.bind, () => {
+        httpServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+    process.stderr.write(
+      `keenetic-mcp listening on http://${httpOpts.bind}:${httpOpts.port}/mcp (readOnly=${config.readOnly})\n`
+    );
+    return;
+  }
 
   await createServer(ctx).connect(new StdioServerTransport());
 }
