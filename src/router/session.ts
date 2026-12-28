@@ -146,6 +146,13 @@ export class Session {
     const probe = await this.send('GET', '/auth');
     if (probe.status === 200) return;
 
+    if (!this.opts.password) {
+      throw new AuthError(
+        `No password configured for user "${this.opts.login}". ` +
+          'Set KEENETIC_PASSWORD or run "npx keenetic-mcp init".'
+      );
+    }
+
     // 5.2 adds ndw4 and, on some builds, stops accepting ndw2 altogether:
     // a Hopper on 5.2 Beta 3 rejects the ndw2 key for the right password.
     const ndw4 = ndw4Endpoint(probe.headers.get('WWW-Authenticate'));

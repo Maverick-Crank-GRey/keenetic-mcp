@@ -95,6 +95,16 @@ describe('Session authentication', () => {
     const session = new Session({ host: HOST, login: LOGIN, password: PASSWORD });
     await expect(session.request('GET', '/rci/show/version')).rejects.toThrow(/rejected credentials/i);
   });
+
+  it('fails fast without posting credentials when password is empty and auth is required', async () => {
+    const fetchMock = vi.fn(async (_url: string | URL, _init?: RequestInit) => challengeResponse());
+    vi.stubGlobal('fetch', fetchMock);
+
+    const session = new Session({ host: HOST, login: LOGIN, password: '' });
+    await expect(session.request('GET', '/rci/show/version')).rejects.toThrow(AuthError);
+    await expect(session.request('GET', '/rci/show/version')).rejects.toThrow(/KEENETIC_PASSWORD/);
+    expect(fetchMock.mock.calls.some(c => c[1]?.method === 'POST')).toBe(false);
+  });
 });
 
 describe('Session retry behaviour', () => {
