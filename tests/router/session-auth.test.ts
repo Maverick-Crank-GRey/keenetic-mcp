@@ -186,4 +186,189 @@ describe('Session retry behaviour', () => {
     expect(res.status).toBe(200);
     expect(authPosts).toBe(2);
   });
+
+  it('ignores KeenDNS X-Detail cookies on 403/503 and clears any stale session cookie', async () => {
+    const sentCookies: Array<string | null> = [];
+    let step = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const cookie = new Headers(init?.headers).get('cookie');
+        sentCookies.push(cookie);
+        if (u.endsWith('/auth')) {
+          return init?.method === 'POST' ? new Response(null, { status: 200 }) : challengeResponse();
+        }
+        step += 1;
+        if (step === 1) {
+          return new Response(null, {
+            status: 200,
+            headers: { 'Set-Cookie': `${COOKIE_NAME}=stale-sid; Path=/` }
+          });
+        }
+        if (step === 2) {
+          return new Response('Access Denied', {
+            status: 403,
+            headers: { 'Set-Cookie': 'X-Detail="403 20"; Max-Age=300' }
+          });
+        }
+        if (step === 3) {
+          return new Response('Service Unavailable', {
+            status: 503,
+            headers: { 'Set-Cookie': 'X-Detail="503 1"; Max-Age=300' }
+          });
+        }
+        return new Response('{"ok":true}', { status: 200 });
+      })
+    );
+
+    const session = new Session({ host: HOST, login: LOGIN, password: PASSWORD });
+    expect((await session.request('GET', '/rci/1')).status).toBe(200);
+    expect((await session.request('GET', '/rci/2')).status).toBe(403);
+    expect((await session.request('GET', '/rci/3')).status).toBe(503);
+    expect((await session.request('GET', '/rci/4')).status).toBe(200);
+
+    // After 403, stale-sid must be cleared and X-Detail must never be sent.
+    expect(sentCookies).toEqual([null, `${COOKIE_NAME}=stale-sid`, null, null]);
+  });
+
+  it('clears stale cookie before GET /auth on re-authentication', async () => {
+    let authGetCookie: string | null | undefined;
+    let dataCalls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const cookie = new Headers(init?.headers).get('cookie');
+        if (u.endsWith('/auth')) {
+          if (init?.method !== 'POST') {
+            authGetCookie = cookie;
+            return challengeResponse();
+          }
+          return new Response(null, { status: 200 });
+        }
+        dataCalls += 1;
+        if (dataCalls === 1) {
+          return new Response(null, {
+            status: 200,
+            headers: { 'Set-Cookie': `${COOKIE_NAME}=old-sid; Path=/` }
+          });
+        }
+        if (dataCalls === 2) return new Response(null, { status: 401 });
+        return new Response('{"ok":true}', { status: 200 });
+      })
+    );
+
+    const session = new Session({ host: HOST, login: LOGIN, password: PASSWORD });
+    expect((await session.request('GET', '/rci/1')).status).toBe(200);
+    expect((await session.request('GET', '/rci/2')).status).toBe(200);
+    expect(authGetCookie).toBeNull();
+  });
+
+  it('ignores concurrent non-auth Set-Cookie responses while authenticate() is in flight', async () => {
+    let releaseAuth!: () => void;
+    const authGate = new Promise<void>(resolve => {
+      releaseAuth = resolve;
+    });
+    let releasePoison!: () => void;
+    const poisonGate = new Promise<void>(resolve => {
+      releasePoison = resolve;
+    });
+    let authGetDone!: () => void;
+    const onAuthGetDone = new Promise<void>(resolve => {
+      authGetDone = resolve;
+    });
+
+    let authPostCookie: string | null | undefined;
+    let seenB = false;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const cookie = new Headers(init?.headers).get('cookie');
+        if (u.endsWith('/auth')) {
+          if (init?.method !== 'POST') {
+            const res = challengeResponse();
+            authGetDone();
+            return res;
+          }
+          authPostCookie = cookie;
+          await authGate;
+          return new Response(null, { status: 200 });
+        }
+        if (u.endsWith('/rci/a')) {
+          return cookie === `${COOKIE_NAME}=sid-1`
+            ? new Response('{"ok":true}', { status: 200 })
+            : new Response(null, { status: 401 });
+        }
+        if (u.endsWith('/rci/b') && !seenB) {
+          seenB = true;
+          await poisonGate;
+          return new Response('Service Unavailable', {
+            status: 503,
+            headers: { 'Set-Cookie': 'X-Detail="503 1"; Max-Age=300' }
+          });
+        }
+        return cookie === `${COOKIE_NAME}=sid-1`
+          ? new Response('{"ok":true}', { status: 200 })
+          : new Response(null, { status: 401 });
+      })
+    );
+
+    const session = new Session({ host: HOST, login: LOGIN, password: PASSWORD });
+    const reqA = session.request('GET', '/rci/a');
+    const reqB = session.request('GET', '/rci/b');
+
+    await onAuthGetDone;
+    // Let /rci/b resolve with 503 + X-Detail while authenticate() is still running.
+    releasePoison();
+    const resB = await reqB;
+    expect(resB.status).toBe(503);
+
+    releaseAuth();
+    const resA = await reqA;
+    expect(resA.status).toBe(200);
+    expect(authPostCookie).toBe(`${COOKIE_NAME}=sid-1`);
+
+    // Confirm session cookie survived the concurrent 503.
+    const reqC = await session.request('GET', '/rci/c');
+    expect(reqC.status).toBe(200);
+  });
+
+  it('clears pre-auth cookie when authenticate() fails mid-handshake', async () => {
+    let authCalls = 0;
+    const dataCookies: Array<string | null> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, init?: RequestInit) => {
+        const u = String(url);
+        const cookie = new Headers(init?.headers).get('cookie');
+        if (u.endsWith('/auth')) {
+          if (init?.method !== 'POST') {
+            return new Response(null, {
+              status: 401,
+              headers: {
+                'X-NDM-Realm': REALM,
+                'X-NDM-Challenge': CHALLENGE,
+                'Set-Cookie': `${COOKIE_NAME}=preauth-sid; Path=/`
+              }
+            });
+          }
+          authCalls += 1;
+          return new Response(null, { status: authCalls === 1 ? 401 : 200 });
+        }
+        dataCookies.push(cookie);
+        return authCalls >= 2
+          ? new Response('{"ok":true}', { status: 200 })
+          : new Response(null, { status: 401 });
+      })
+    );
+
+    const session = new Session({ host: HOST, login: LOGIN, password: PASSWORD });
+    await expect(session.request('GET', '/rci/a')).rejects.toThrow(AuthError);
+    const res = await session.request('GET', '/rci/a');
+    expect(res.status).toBe(200);
+    expect(dataCookies).toEqual([null, null, `${COOKIE_NAME}=preauth-sid`]);
+  });
 });

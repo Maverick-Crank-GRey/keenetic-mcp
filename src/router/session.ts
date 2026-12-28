@@ -101,14 +101,24 @@ export class Session {
     if (!this.authInFlight) {
       // Cleared in `finally` so a rejected attempt is never cached: the next
       // caller starts a fresh handshake rather than inheriting the failure.
-      this.authInFlight = this.authenticate().finally(() => {
-        this.authInFlight = null;
-      });
+      this.authInFlight = this.authenticate()
+        .catch(err => {
+          this.cookie = null;
+          throw err;
+        })
+        .finally(() => {
+          this.authInFlight = null;
+        });
     }
     return this.authInFlight;
   }
 
-  protected async send(method: 'GET' | 'POST', path: string, body?: unknown): Promise<Response> {
+  protected async send(
+    method: 'GET' | 'POST',
+    path: string,
+    body?: unknown,
+    isAuth = false
+  ): Promise<Response> {
     const headers: Record<string, string> = {};
     if (this.cookie) headers['cookie'] = this.cookie;
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -130,20 +140,41 @@ export class Session {
     } catch (cause) {
       throw new TransportError(`${method} ${url} failed: ${(cause as Error).message}.`);
     }
-    this.captureCookie(res);
+    this.captureCookie(res, isAuth);
     return res;
   }
 
-  protected captureCookie(res: Response): void {
+  protected captureCookie(res: Response, isAuth = false): void {
+    // Do not let concurrent non-auth responses clobber an in-flight handshake cookie.
+    if (this.authInFlight && !isAuth) return;
+
+    // Never capture diagnostic cookies from error responses (e.g. KeenDNS X-Detail on 403/503).
+    // Clear any stale session cookie so the next request starts clean.
+    if (res.status === 403 || res.status >= 500) {
+      if (!isAuth) this.cookie = null;
+      return;
+    }
+
+    if (res.status !== 200 && res.status !== 401) return;
+
     const set = res.headers.getSetCookie();
     for (const raw of set) {
-      const pair = raw.split(';', 1)[0];
-      if (pair && pair.includes('=')) this.cookie = pair;
+      if (/;\s*max-age=0(?:\s*;|$)/i.test(raw)) continue;
+      const pair = raw.split(';', 1)[0]?.trim();
+      if (!pair) continue;
+      const eq = pair.indexOf('=');
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (!value || name.toLowerCase() === 'x-detail') continue;
+      this.cookie = pair;
     }
   }
 
   protected async authenticate(): Promise<void> {
-    const probe = await this.send('GET', '/auth');
+    // Never send a stale pre-reboot or expired cookie into /auth; KeenDNS may answer 403.
+    this.cookie = null;
+    const probe = await this.send('GET', '/auth', undefined, true);
     if (probe.status === 200) return;
 
     // 5.2 adds ndw4 and, on some builds, stops accepting ndw2 altogether:
@@ -165,7 +196,7 @@ export class Session {
     }
 
     const password = deriveAuthKey(this.opts.login, realm, this.opts.password, challenge);
-    const res = await this.send('POST', '/auth', { login: this.opts.login, password });
+    const res = await this.send('POST', '/auth', { login: this.opts.login, password }, true);
     if (res.status !== 200) {
       throw new AuthError(
         `The router rejected credentials for user "${this.opts.login}" (HTTP ${res.status}).` +
@@ -231,11 +262,16 @@ export class Session {
       throw rejected('the router did not prove it knows this password, so the password is likely wrong');
     }
 
-    const done = await this.send('POST', endpoint, {
-      login,
-      nonce,
-      'signature-proof': proof(`${authMessage};signature4=${signature}`)
-    });
+    const done = await this.send(
+      'POST',
+      endpoint,
+      {
+        login,
+        nonce,
+        'signature-proof': proof(`${authMessage};signature4=${signature}`)
+      },
+      true
+    );
     if (done.status !== 200) throw rejected(`HTTP ${done.status} on the last step`);
   }
 
@@ -244,7 +280,7 @@ export class Session {
     body: Record<string, string>,
     rejected: (why: string) => AuthError
   ): Promise<Record<string, unknown>> {
-    const res = await this.send('POST', endpoint, body);
+    const res = await this.send('POST', endpoint, body, true);
     const data = res.headers.get('X-NDM-Data');
     if (!data) throw rejected(`no X-NDM-Data in the reply (HTTP ${res.status})`);
     let reply: Record<string, unknown>;
